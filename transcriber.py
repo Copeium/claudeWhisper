@@ -79,15 +79,10 @@ class DownloadCancelledError(Exception):
 
 
 def is_model_cached(model_size: str) -> bool:
-    try:
-        from huggingface_hub import scan_cache_dir
-        repo_id = MODEL_REPOS.get(model_size, f"Systran/faster-whisper-{model_size}")
-        for repo in scan_cache_dir().repos:
-            if repo.repo_id == repo_id:
-                return True
-        return False
-    except Exception:
-        return False
+    base = os.environ.get(
+        "VOICESCRIBE_CACHE",
+        os.path.join(os.path.expanduser("~"), ".cache", "voicescribe", "models"))
+    return os.path.exists(os.path.join(base, model_size, "model.bin"))
 
 
 def _fmt_bytes(b: int) -> str:
@@ -151,43 +146,65 @@ class TranscriberWorker(threading.Thread):
     def stop(self):
         self._stop_event.set()
 
+    def _model_dir(self) -> str:
+        """Our own simple cache folder — no HF cache structure."""
+        base = os.environ.get(
+            "VOICESCRIBE_CACHE",
+            os.path.join(os.path.expanduser("~"), ".cache", "voicescribe", "models"))
+        return os.path.join(base, self.model_size)
+
+    def _is_downloaded(self) -> bool:
+        """Check if model.bin exists in our cache folder."""
+        return os.path.exists(os.path.join(self._model_dir(), "model.bin"))
+
     # ── download ──────────────────────────────────────────────────────────────
     def _download(self):
         """
-        Download model files directly with requests, chunk by chunk.
-        Cancel flag checked every 8 KB — instant response, no subprocess,
-        no tqdm hacks, works when frozen by PyInstaller.
+        Download only the files faster-whisper actually needs into a flat folder.
+        One copy, no blobs, no symlinks, no HF cache structure.
+        Cancel checked every 8 KB.
         """
-        import requests, shutil
+        import requests
 
-        repo_id = MODEL_REPOS.get(self.model_size,
-                                  f"Systran/faster-whisper-{self.model_size}")
+        repo_id   = MODEL_REPOS.get(self.model_size,
+                                    f"Systran/faster-whisper-{self.model_size}")
+        model_dir = self._model_dir()
+        os.makedirs(model_dir, exist_ok=True)
 
-        hf_home     = os.environ.get(
-            "HF_HOME", os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
-        model_dir   = os.path.join(hf_home, "hub",
-                                   "models--" + repo_id.replace("/", "--"))
-        blobs_dir   = os.path.join(model_dir, "blobs")
-        os.makedirs(blobs_dir, exist_ok=True)
-
-        self.status_callback(f"⬇ Fetching file list for {self.model_size}…")
+        self.status_callback(f"⬇ Downloading to: {model_dir}")
         self.progress_callback(0, 1, "Connecting…")
 
         resp = requests.get(
             f"https://huggingface.co/api/models/{repo_id}", timeout=15)
         resp.raise_for_status()
-        files = [s["rfilename"] for s in resp.json().get("siblings", [])]
+        all_files = [s["rfilename"] for s in resp.json().get("siblings", [])]
+
+        # Keep only files faster-whisper needs — filter by extension,
+        # skip known-useless heavy files
+        SKIP = {
+            "pytorch_model.bin", "pytorch_model.fp16.bin",
+            "model.safetensors",  "flax_model.msgpack",
+            "tf_model.h5",        "rust_model.ot",
+        }
+        KEEP_EXT = {".bin", ".json", ".txt", ".tiktoken"}
+        files = [
+            f for f in all_files
+            if os.path.splitext(f)[1] in KEEP_EXT
+            and os.path.basename(f) not in SKIP
+        ]
+
         if not files:
-            raise RuntimeError("No files found in model repo")
+            raise RuntimeError("No usable files found in model repo")
 
         total_files = len(files)
-        CHUNK_SIZE  = 8 * 1024  # 8 KB — frequent cancel checks
+        CHUNK_SIZE  = 8 * 1024
 
         for i, filename in enumerate(files):
             if self._cancel_download.is_set():
                 raise DownloadCancelledError("Cancelled")
 
-            dest = os.path.join(blobs_dir, filename.replace("/", "__"))
+            # Flatten — all files go directly in model_dir
+            dest = os.path.join(model_dir, os.path.basename(filename))
             tmp  = dest + ".tmp"
 
             if os.path.exists(dest):
@@ -195,7 +212,7 @@ class TranscriberWorker(threading.Thread):
                 continue
 
             self.status_callback(
-                f"⬇ {self.model_size}  [{i+1}/{total_files}]  {filename}")
+                f"⬇ {self.model_size}  [{i+1}/{total_files}]  {os.path.basename(filename)}")
 
             try:
                 url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
@@ -212,7 +229,8 @@ class TranscriberWorker(threading.Thread):
                                 raise DownloadCancelledError("Cancelled")
                             f.write(chunk)
                             received += len(chunk)
-                            self.progress_callback(received, total_bytes, filename)
+                            self.progress_callback(received, total_bytes,
+                                                   os.path.basename(filename))
                 os.replace(tmp, dest)
 
             except DownloadCancelledError:
@@ -222,40 +240,23 @@ class TranscriberWorker(threading.Thread):
                     os.remove(tmp)
                 raise RuntimeError(f"Failed to download {filename}: {e}")
 
-        # Create snapshot dir with links so faster_whisper can locate the files
-        snap_dir = os.path.join(model_dir, "snapshots", "main")
-        os.makedirs(snap_dir, exist_ok=True)
-        for filename in files:
-            blob = os.path.join(blobs_dir, filename.replace("/", "__"))
-            link = os.path.join(snap_dir, os.path.basename(filename))
-            if not os.path.exists(link) and os.path.exists(blob):
-                try:
-                    os.symlink(blob, link)
-                except (OSError, NotImplementedError):
-                    shutil.copy2(blob, link)
-
         self.progress_callback(total_files, total_files, "Done")
 
     def _cleanup(self):
-        """Delete the partial model cache folder."""
+        """Delete the partial model folder."""
         import shutil
-        repo_id = MODEL_REPOS.get(self.model_size,
-                                  f"Systran/faster-whisper-{self.model_size}")
         try:
-            hf_home   = os.environ.get(
-                "HF_HOME", os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
-            repo_path = os.path.join(hf_home, "hub",
-                                     "models--" + repo_id.replace("/", "--"))
-            if os.path.exists(repo_path):
-                shutil.rmtree(repo_path, ignore_errors=True)
+            d = self._model_dir()
+            if os.path.exists(d):
+                shutil.rmtree(d, ignore_errors=True)
                 self.status_callback("🗑 Partial download deleted.")
         except Exception as e:
             self.status_callback(f"⚠ Cleanup error: {e}")
 
     # ── main thread ───────────────────────────────────────────────────────────
     def run(self):
-        # 1. Download if not cached
-        if not is_model_cached(self.model_size):
+        # 1. Download if not already in our cache
+        if not self._is_downloaded():
             try:
                 self._download()
             except DownloadCancelledError:
@@ -268,13 +269,14 @@ class TranscriberWorker(threading.Thread):
                 self.progress_callback(-1, 1, "")
                 return
 
-        self.progress_callback(-1, 1, "")  # hide bar
+        self.progress_callback(-1, 1, "")
 
-        # 2. Load model
-        self.status_callback(f"⏳ Loading {self.model_size} model into memory…")
+        # 2. Load model from our flat folder
+        model_path = self._model_dir()
+        self.status_callback(f"⏳ Loading {self.model_size} from {model_path}…")
         try:
             model = faster_whisper.WhisperModel(
-                self.model_size, device="auto", compute_type="int8")
+                model_path, device="auto", compute_type="int8")
         except Exception as e:
             self.status_callback(f"❌ Model load failed: {e}")
             return
