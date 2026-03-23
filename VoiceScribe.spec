@@ -52,7 +52,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="VoiceScribe",
+    name="VoiceScribe v1.1",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
