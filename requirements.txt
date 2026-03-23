@@ -1,0 +1,25 @@
+# VoiceScribe — Python Desktop Transcription App
+# Install all dependencies with:
+#   pip install -r requirements.txt
+
+# ── Core ──────────────────────────────────────────────────────────────────────
+faster-whisper>=1.0.0     # Multilingual Whisper transcription (CTranslate2 backend)
+sounddevice>=0.4.6        # Cross-platform audio input (mic + system loopback)
+numpy>=1.24.0             # Audio buffer processing
+
+# ── Optional: GPU acceleration ────────────────────────────────────────────────
+# If you have an NVIDIA GPU with CUDA, faster-whisper will auto-detect it.
+# For CPU-only (default), int8 quantisation keeps it fast.
+
+# ── Notes ─────────────────────────────────────────────────────────────────────
+# tkinter ships with Python on Windows/macOS.
+# On Linux (Debian/Ubuntu):  sudo apt install python3-tk
+# On Linux (Fedora/RHEL):    sudo dnf install python3-tkinter
+#
+# SYSTEM AUDIO (loopback capture):
+#   Windows  — Enable "Stereo Mix" in Sound > Recording devices, then select it
+#              in VoiceScribe's device list (marked 🔊).
+#   macOS    — Install BlackHole (https://github.com/ExistentialAudio/BlackHole)
+#              and select it as the input device.
+#   Linux    — A PulseAudio/PipeWire monitor source will appear automatically
+#              (e.g. "Monitor of Built-in Audio Analog Stereo"). Select it.
