@@ -6,6 +6,7 @@
 faster-whisper>=1.0.0     # Multilingual Whisper transcription (CTranslate2 backend)
 sounddevice>=0.4.6        # Cross-platform audio input (mic + system loopback)
 numpy>=1.24.0             # Audio buffer processing
+requests>=2.28.0          # Direct model downloading with cancel support
 
 # ── Optional: GPU acceleration ────────────────────────────────────────────────
 # If you have an NVIDIA GPU with CUDA, faster-whisper will auto-detect it.
